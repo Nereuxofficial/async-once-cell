@@ -676,6 +676,27 @@ impl<'a> Step<'a> {
     }
 }
 
+struct WaitFuture<'a, T> {
+    cell: &'a OnceCell<T>,
+}
+
+impl<'a, T> Future for WaitFuture<'a, T> {
+    type Output = &'a T;
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context) -> task::Poll<Self::Output> {
+        let this = self.get_mut();
+        // Shouldn't be relaxed fine here since then we are sure that
+        // the initialization has already occured and a de-initialization is not possible?
+        let state = this.cell.inner.state.load(Ordering::Acquire);
+        if state & READY_BIT == 0 {
+            // TODO: In this case we should get the waker from the context and put it inside
+            // the mutex to be activated by the initializer
+            task::Poll::Pending
+        } else {
+            task::Poll::Ready(unsafe { (*this.cell.value.get()).assume_init_ref() })
+        }
+    }
+}
+
 struct InitFuture<'a, T, F> {
     cell: &'a OnceCell<T>,
     init: F,
@@ -791,6 +812,16 @@ impl<T> OnceCell<T> {
         let mut init = pin!(init);
 
         InitFuture::new(self, |cx| init.as_mut().poll(cx)).await
+    }
+
+    pub async fn wait(&self) -> &T {
+        let state = self.inner.state.load(Ordering::Acquire);
+
+        if state & READY_BIT == 0 {
+            WaitFuture { cell: self }.await
+        } else {
+            unsafe { (*self.value.get()).assume_init_ref() }
+        }
     }
 
     /// Gets the reference to the underlying value.
